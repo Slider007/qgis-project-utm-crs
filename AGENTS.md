@@ -1,7 +1,7 @@
 # Плагин QGIS «СК проекта: UTM и МСК»
 
 Устройство и возможности — в `README.md`. Общие правила модулей компании — в
-`~/Projects/QGIS/CLAUDE.md`.
+`~/Projects/01_altan/qgis/CLAUDE.md`.
 
 ## Как выпускать версию
 
@@ -67,7 +67,7 @@
 - Папка плагина `project_utm_crs` — это id у пользователей, не менять.
 - Кнопка — на общей панели «Альтан-Эко», пункт — в подменю «Модули → Альтан-Эко»
   с логотипом: `altan_toolbar.py` и `altan_logo.svg` копируются из
-  `~/Projects/QGIS/shared/` без изменений.
+  `~/Projects/01_altan/qgis/shared/` без изменений.
 - Проверка в настоящем QGIS: `QGIS --profiles-path <tmp> --code check.py`.
   QGIS-LTR на macOS хранит настройки профиля в
   `<tmp>/profiles/default/qgis.org/QGIS3.ini` (не в `QGIS/QGIS3.ini`):
