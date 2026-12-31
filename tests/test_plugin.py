@@ -3,6 +3,7 @@
 Настройки QGIS уводятся во временный профиль tests/_profile.
 """
 
+import math
 import os
 import re
 import shutil
@@ -32,6 +33,7 @@ from qgis.core import (  # noqa: E402
     QgsPointXY,
     QgsProject,
     QgsRectangle,
+    QgsVectorLayer,
 )
 from qgis.gui import QgsMapCanvas  # noqa: E402
 from qgis.PyQt import sip  # noqa: E402
@@ -50,7 +52,8 @@ assert QSettings().fileName().startswith(PROFILE), QSettings().fileName()
 with warnings.catch_warnings():
     warnings.simplefilter("error", DeprecationWarning)
     import project_utm_crs  # noqa: E402
-    from project_utm_crs import dialog as dialog_module, msk, utm  # noqa: E402
+    from project_utm_crs import dialog as dialog_module, gost, msk, utm  # noqa: E402
+    from project_utm_crs.plugin import ProjectUtmCrsPlugin  # noqa: E402
 
 CTX = QgsCoordinateTransformContext()
 
@@ -116,7 +119,10 @@ class MessageBar:
 
 
 class Iface:
+    alive = []  # окна живут до конца прогона, как главное окно QGIS: иначе на 4.4 segfault
+
     def __init__(self):
+        self.alive.append(self)
         self.window = QMainWindow()
         self.canvas = QgsMapCanvas(self.window)
         self.bar = MessageBar()
@@ -464,6 +470,151 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(self.iface.menu, [])
         self.assertIsNone(self.plugin.dialog)
         self.plugin.initGui()  # для tearDown
+
+
+class GostTest(unittest.TestCase):
+    """Переходы по ГОСТ 32453-2017; эталоны — независимый расчет 30.12.2026 (verifikaciya калькулятора)."""
+
+    # система, B, L в ней -> B, L в WGS 84
+    CASES = [("EPSG:4284", 55.75, 37.6173, 55.750042569, 37.615425800),
+             ("EPSG:4284", 43.1, 131.9, 43.100306854, 131.901092975)]
+
+    def setUp(self):
+        QgsProject.instance().clear()
+
+    def metres(self, project, src, dst, x, y, lat, lon):
+        p = QgsCoordinateTransform(QgsCoordinateReferenceSystem(src), QgsCoordinateReferenceSystem(dst),
+                                   project.transformContext()).transform(QgsPointXY(x, y))
+        return math.hypot((p.y() - lat) * 111320, (p.x() - lon) * 111320 * math.cos(math.radians(lat)))
+
+    def test_sk42(self):
+        project = QgsProject.instance()
+        gost.apply(project)
+        for src, b, l, lat, lon in self.CASES:
+            self.assertLess(self.metres(project, src, "EPSG:4326", l, b, lat, lon), 0.001)
+
+    def test_zone4(self):
+        project = QgsProject.instance()
+        project.setCrs(QgsCoordinateReferenceSystem("EPSG:28404"))
+        gost.apply(project)
+        ctx = project.transformContext()
+        p = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4284"),
+                                   QgsCoordinateReferenceSystem("EPSG:28404"), ctx).transform(QgsPointXY(20.5, 54.71))
+        a = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4284"),
+                                   QgsCoordinateReferenceSystem("EPSG:4326"), ctx).transform(QgsPointXY(20.5, 54.71))
+        b = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:28404"),
+                                   QgsCoordinateReferenceSystem("EPSG:4326"), ctx).transform(p)
+        self.assertLess(math.hypot(a.x() - b.x(), a.y() - b.y()) * 111320, 0.001)
+
+    def test_gsk_both_ways(self):
+        project = QgsProject.instance()
+        gost.apply(project)
+        lat, lon = 55.750001359, 37.617302793  # WGS 84 (55.75, 37.6173) в ГСК-2011
+        self.assertLess(self.metres(project, "EPSG:4326", "EPSG:7683", 37.6173, 55.75, lat, lon), 0.001)
+        self.assertLess(self.metres(project, "EPSG:7683", "EPSG:4326", lon, lat, 55.75, 37.6173), 0.002)
+
+    def test_keeps_user_choice_and_is_repeatable(self):
+        project = QgsProject.instance()
+        src, dst = QgsCoordinateReferenceSystem("EPSG:4284"), QgsCoordinateReferenceSystem("EPSG:4326")
+        context = project.transformContext()
+        context.addCoordinateOperation(src, dst, "+proj=noop", False)
+        project.setTransformContext(context)
+        self.assertGreater(gost.apply(project), 0)
+        self.assertEqual(project.transformContext().calculateCoordinateOperation(src, dst), "+proj=noop")
+        self.assertEqual(gost.apply(project), 0)
+
+    def round_trip(self, src, dst, lon, lat):
+        """src -> dst по проекту и напрямую через WGS 84 (src -> 4326 -> dst): расхождение в единицах dst."""
+        project = QgsProject.instance()
+        ctx = project.transformContext()
+        def go(a, b, p):
+            return QgsCoordinateTransform(a, b, ctx).transform(p)
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        start = QgsPointXY(lon, lat)
+        return go(src, dst, start).distance(go(wgs, dst, go(src, wgs, start)))
+
+    def test_gsk_to_other_datums(self):
+        project = QgsProject.instance()
+        codes = ["EPSG:4284", "EPSG:28407", "EPSG:4200", "EPSG:32637"]
+        for code in codes:
+            project.addMapLayer(QgsVectorLayer("Point?crs=" + code, code, "memory"))
+        gost.apply(project)
+        src = QgsCoordinateReferenceSystem("EPSG:7683")
+        for code in codes:
+            dst = QgsCoordinateReferenceSystem(code)
+            self.assertLess(self.round_trip(src, dst, 37.6, 55.75), 1e-8 if dst.isGeographic() else 0.002, code)
+
+    def test_units_and_own_shift(self):
+        project = QgsProject.instance()
+        feet = QgsCoordinateReferenceSystem("EPSG:8035")
+        own = QgsCoordinateReferenceSystem.fromProj(
+            "+proj=tmerc +lon_0=39 +x_0=500000 +ellps=WGS84 +towgs84=100,0,0,0,0,0,0 +units=km")
+        gost.apply(project)
+        context = project.transformContext()
+        src = QgsCoordinateReferenceSystem("EPSG:7683")
+        for dst, lon, lat in ((feet, -63, 40), (own, 37.6, 55.75)):
+            plain = QgsCoordinateTransform(src, dst, QgsCoordinateTransformContext()).transform(QgsPointXY(lon, lat))
+            project.setCrs(dst)
+            gost.apply(project)
+            ours = QgsCoordinateTransform(src, dst, project.transformContext()).transform(QgsPointXY(lon, lat))
+            scale = 0.001 if dst == own else 3.28084
+            self.assertLess(ours.distance(plain), 200 * scale, dst.toProj())
+
+    def test_user_choice_without_code(self):
+        project = QgsProject.instance()
+        own = QgsCoordinateReferenceSystem()
+        own.createFromWkt(QgsCoordinateReferenceSystem.fromProj(
+            "+proj=laea +lat_0=60 +lon_0=40 +datum=WGS84").toWkt())
+        project.setCrs(own)
+        src = QgsCoordinateReferenceSystem("EPSG:7683")
+        context = project.transformContext()
+        context.addCoordinateOperation(src, own, "+proj=noop", False)
+        project.setTransformContext(context)
+        gost.apply(project)
+        self.assertEqual(project.transformContext().calculateCoordinateOperation(src, own), "+proj=noop")
+        self.assertEqual(gost.apply(project), 0)
+
+    def test_own_geographic(self):
+        """Свои системы в градусах: ответ в градусах и по числам ГОСТ, а не «туда и обратно»."""
+        project = QgsProject.instance()
+        sk42 = QgsCoordinateReferenceSystem.fromProj(
+            "+proj=longlat +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22")
+        gsk = QgsCoordinateReferenceSystem.fromProj("+proj=longlat +ellps=GSK2011")
+        project.addMapLayer(QgsVectorLayer("Point?crs=EPSG:4284", "a", "memory"))
+        project.setCrs(sk42)
+        gost.apply(project)
+        ctx = project.transformContext()
+        go = lambda a, p: QgsCoordinateTransform(a, sk42, ctx).transform(p)
+        # WGS 84 -> ГСК-2011 -> своя СК-42 совпадает с WGS 84 -> своя СК-42
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        in_gsk = QgsPointXY(37.617302793, 55.750001359)
+        self.assertLess(go(QgsCoordinateReferenceSystem("EPSG:7683"), in_gsk).distance(
+            go(wgs, QgsPointXY(37.6173, 55.75))), 1e-7)
+        project.setCrs(gsk)
+        gost.apply(project)
+        p = QgsCoordinateTransform(gsk, wgs, project.transformContext()).transform(in_gsk)
+        self.assertLess(p.distance(QgsPointXY(37.6173, 55.75)), 1e-7)
+
+    def test_sk42_from_prj(self):
+        """СК-42 без кода EPSG (из .prj): QGIS сам приписывает ей +towgs84, это не свой переход."""
+        own = QgsCoordinateReferenceSystem()
+        own.createFromWkt(
+            'PROJCS["x",GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3]],'
+            'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+            'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",38.4],PARAMETER["scale_factor",1],'
+            'PARAMETER["false_easting",250000],PARAMETER["false_northing",0],UNIT["metre",1]]')
+        self.assertEqual(gost.datum(own), "sk42")
+        self.assertEqual(gost.datum(QgsCoordinateReferenceSystem("EPSG:4200")), "")
+
+    def test_signals(self):
+        project = QgsProject.instance()
+        self.iface = Iface()
+        plugin = ProjectUtmCrsPlugin(self.iface)
+        plugin.initGui()
+        project.addMapLayer(QgsVectorLayer("Point?crs=EPSG:28404", "p", "memory"))
+        self.assertTrue(project.transformContext().hasTransform(
+            QgsCoordinateReferenceSystem("EPSG:28404"), QgsCoordinateReferenceSystem("EPSG:4326")))
+        plugin.unload()
 
 
 def _leftover_dirs():

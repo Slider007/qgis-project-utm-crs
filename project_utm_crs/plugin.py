@@ -1,8 +1,9 @@
 import os
 
+from qgis.core import QgsProject
 from qgis.PyQt.QtGui import QIcon
 
-from . import altan_toolbar
+from . import altan_toolbar, gost
 
 try:  # Qt6 / QGIS 4: QAction живёт в QtGui
     from qgis.PyQt.QtGui import QAction
@@ -30,8 +31,24 @@ class ProjectUtmCrsPlugin:
         self.action.triggered.connect(self.run)
         altan_toolbar.add_action(self.iface, self.action)
         altan_toolbar.add_to_menu(self.iface, self.action)
+        for signal in self._signals():
+            signal.connect(self.gost)
+        self.gost()
+
+    def _signals(self):
+        project = QgsProject.instance()
+        return project.crsChanged, project.layersAdded, project.readProject
+
+    def gost(self, *args):
+        """Переходы СК-42 и ГСК-2011 по ГОСТ 32453-2017 в открытом проекте."""
+        gost.apply(QgsProject.instance())
 
     def unload(self):
+        for signal in self._signals():
+            try:
+                signal.disconnect(self.gost)
+            except (TypeError, RuntimeError):  # не был подключен
+                pass
         if self.action:
             altan_toolbar.remove_from_menu(self.iface, self.action)
             altan_toolbar.remove_action(self.iface, self.action)
